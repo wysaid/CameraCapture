@@ -366,13 +366,14 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     _videoOutput = [[AVCaptureVideoDataOutput alloc] init];
     [_videoOutput setAlwaysDiscardsLateVideoFrames:YES]; // better performance
 
-    auto& requiredPixelFormat = _provider->getFrameProperty().outputPixelFormat;
+    auto& frameProperty = _provider->getFrameProperty();
+    auto requiredPixelFormat = frameProperty.outputPixelFormat;
 
     if (requiredPixelFormat == PixelFormat::Unknown) { /// Default to BGRA32 if not set
         requiredPixelFormat = PixelFormat::BGRA32;
     }
 
-    auto& cameraPixelFormat = _provider->getFrameProperty().cameraPixelFormat;
+    auto cameraPixelFormat = frameProperty.cameraPixelFormat;
     if (cameraPixelFormat == PixelFormat::Unknown) {
         cameraPixelFormat = requiredPixelFormat;
     }
@@ -380,7 +381,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     { /// Handle pixel format
         static_assert(sizeof(cameraPixelFormat) == sizeof(uint32_t), "size must match");
 
-        [self fixPixelFormat];
+        [self fixPixelFormat:cameraPixelFormat];
 
         NSArray* supportedFormats = [_videoOutput availableVideoCVPixelFormatTypes];
         if (infoLogEnabled()) {
@@ -503,6 +504,11 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
 
     CCAP_NSLOG_V(@"ccap: videoOutput.connections,count = %lu", (unsigned long)_videoOutput.connections.count);
     [self flushResolution];
+    if (!_session) {
+        return NO;
+    }
+    frameProperty.outputPixelFormat = requiredPixelFormat;
+    frameProperty.cameraPixelFormat = cameraPixelFormat;
     _opened = YES;
     return _opened;
 }
@@ -673,8 +679,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     }
 }
 
-- (void)fixPixelFormat {
-    auto& internalFormat = _provider->getFrameProperty().cameraPixelFormat;
+- (void)fixPixelFormat:(PixelFormat&)internalFormat {
     switch (internalFormat) {
     case PixelFormat::I420:
         reportError(ErrorCode::UnsupportedPixelFormat, "I420 is not supported on macOS, fallback to NV12");
@@ -1083,17 +1088,22 @@ bool ProviderApple::openCamera(std::string_view deviceName) {
     m_isFileMode = false;
 
     @autoreleasepool {
-        m_imp = [[CameraCaptureObjc alloc] initWithProvider:this];
+        CameraCaptureObjc* camera = [[CameraCaptureObjc alloc] initWithProvider:this];
+        m_imp = camera;
         if (!deviceName.empty()) {
-            [m_imp setCameraName:@(deviceName.data())];
+            [camera setCameraName:@(deviceName.data())];
         }
-        [m_imp setResolution:CGSizeMake(m_frameProp.width, m_frameProp.height)];
-        if (![m_imp open]) {
-            [m_imp destroy];
-            m_imp = nil;
+        [camera setResolution:CGSizeMake(m_frameProp.width, m_frameProp.height)];
+        const bool opened = [camera open];
+        // An error callback can close this camera and open a replacement.
+        if (m_imp != camera) {
             return false;
         }
-        return true;
+        if (!opened) {
+            m_imp = nil;
+            [camera destroy];
+        }
+        return opened;
     }
 }
 
