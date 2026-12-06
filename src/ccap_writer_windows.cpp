@@ -35,6 +35,12 @@ namespace ccap {
 
 namespace {
 
+#if defined(__MINGW32__) && defined(__MINGW64_VERSION_MAJOR) && __MINGW64_VERSION_MAJOR < 9
+// mingw-w64 added these sink writer attribute GUIDs in 9.0.
+constexpr GUID MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS{0xa634a91c, 0x822b, 0x41b9, {0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0}};
+constexpr GUID MF_SINK_WRITER_DISABLE_THROTTLING{0x08b845d8, 0x2b74, 0x4afe, {0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f}};
+#endif
+
 std::string formatHRESULT(HRESULT hr) {
     std::ostringstream stream;
     stream << "0x"
