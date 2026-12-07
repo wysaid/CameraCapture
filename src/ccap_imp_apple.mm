@@ -323,6 +323,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     }
 
     if (![_device hasMediaType:AVMediaTypeVideo]) { /// No video device found
+        [_session commitConfiguration];
         reportError(ErrorCode::NoDeviceFound, "No video device found");
         return NO;
     }
@@ -345,6 +346,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     // Create input device
     _videoInput = [AVCaptureDeviceInput deviceInputWithDevice:_device error:&error];
     if (!_videoInput || error) {
+        [_session commitConfiguration];
         reportError(ErrorCode::DeviceOpenFailed, "Open camera failed" + (error && error.localizedDescription ? (": " + std::string([error.localizedDescription UTF8String])) : ""));
         return NO;
     }
@@ -355,6 +357,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
 
         CCAP_NSLOG_V(@"ccap: Add input to session");
     } else {
+        [_session commitConfiguration];
         reportError(ErrorCode::DeviceOpenFailed, "Session cannot add input device");
         return NO;
     }
@@ -363,13 +366,14 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     _videoOutput = [[AVCaptureVideoDataOutput alloc] init];
     [_videoOutput setAlwaysDiscardsLateVideoFrames:YES]; // better performance
 
-    auto& requiredPixelFormat = _provider->getFrameProperty().outputPixelFormat;
+    auto& frameProperty = _provider->getFrameProperty();
+    auto requiredPixelFormat = frameProperty.outputPixelFormat;
 
     if (requiredPixelFormat == PixelFormat::Unknown) { /// Default to BGRA32 if not set
         requiredPixelFormat = PixelFormat::BGRA32;
     }
 
-    auto& cameraPixelFormat = _provider->getFrameProperty().cameraPixelFormat;
+    auto cameraPixelFormat = frameProperty.cameraPixelFormat;
     if (cameraPixelFormat == PixelFormat::Unknown) {
         cameraPixelFormat = requiredPixelFormat;
     }
@@ -377,7 +381,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     { /// Handle pixel format
         static_assert(sizeof(cameraPixelFormat) == sizeof(uint32_t), "size must match");
 
-        [self fixPixelFormat];
+        [self fixPixelFormat:cameraPixelFormat];
 
         NSArray* supportedFormats = [_videoOutput availableVideoCVPixelFormatTypes];
         if (infoLogEnabled()) {
@@ -472,6 +476,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
         [_session addOutput:_videoOutput];
         CCAP_NSLOG_V(@"ccap: Add output to session");
     } else {
+        [_session commitConfiguration];
         reportError(ErrorCode::DeviceOpenFailed, "Session cannot add output device");
         return NO;
     }
@@ -499,6 +504,11 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
 
     CCAP_NSLOG_V(@"ccap: videoOutput.connections,count = %lu", (unsigned long)_videoOutput.connections.count);
     [self flushResolution];
+    if (!_session) {
+        return NO;
+    }
+    frameProperty.outputPixelFormat = requiredPixelFormat;
+    frameProperty.cameraPixelFormat = cameraPixelFormat;
     _opened = YES;
     return _opened;
 }
@@ -669,8 +679,7 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
     }
 }
 
-- (void)fixPixelFormat {
-    auto& internalFormat = _provider->getFrameProperty().cameraPixelFormat;
+- (void)fixPixelFormat:(PixelFormat&)internalFormat {
     switch (internalFormat) {
     case PixelFormat::I420:
         reportError(ErrorCode::UnsupportedPixelFormat, "I420 is not supported on macOS, fallback to NV12");
@@ -844,12 +853,14 @@ static const void* const kCcapCaptureQueueKey = &kCcapCaptureQueueKey;
 
             [_session beginConfiguration];
 
-            if (_videoInput) {
+            if (_videoInput && [_session.inputs containsObject:_videoInput]) {
                 [_session removeInput:_videoInput];
-                [_session removeOutput:_videoOutput];
-                _videoInput = nil;
-                _videoOutput = nil;
             }
+            if (_videoOutput && [_session.outputs containsObject:_videoOutput]) {
+                [_session removeOutput:_videoOutput];
+            }
+            _videoInput = nil;
+            _videoOutput = nil;
 
             [_session commitConfiguration];
             _session = nil;
@@ -1077,12 +1088,22 @@ bool ProviderApple::openCamera(std::string_view deviceName) {
     m_isFileMode = false;
 
     @autoreleasepool {
-        m_imp = [[CameraCaptureObjc alloc] initWithProvider:this];
+        CameraCaptureObjc* camera = [[CameraCaptureObjc alloc] initWithProvider:this];
+        m_imp = camera;
         if (!deviceName.empty()) {
-            [m_imp setCameraName:@(deviceName.data())];
+            [camera setCameraName:@(deviceName.data())];
         }
-        [m_imp setResolution:CGSizeMake(m_frameProp.width, m_frameProp.height)];
-        return [m_imp open];
+        [camera setResolution:CGSizeMake(m_frameProp.width, m_frameProp.height)];
+        const bool opened = [camera open];
+        // An error callback can close this camera and open a replacement.
+        if (m_imp != camera) {
+            return false;
+        }
+        if (!opened) {
+            m_imp = nil;
+            [camera destroy];
+        }
+        return opened;
     }
 }
 
